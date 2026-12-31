@@ -271,6 +271,8 @@ html[data-brsnr-theme="dark"] .brsnr-theme-opt[data-theme-opt="dark"] {
   height: 38px; padding: 0 10px; border: 1px solid var(--brsnr-border); border-radius: 10px;
   background: var(--brsnr-surface); color: var(--brsnr-text); font-size: 13px; width: 100%; min-width: 0;
 }
+.brsnr-field select[multiple] { height: 82px; padding: 6px 8px; }
+.brsnr-show-amounts input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--brsnr-accent); }
 .brsnr-field input:focus, .brsnr-field select:focus, .brsnr-select-sm:focus { border-color: var(--brsnr-accent); outline: 2px solid var(--brsnr-accent-soft); }
 .brsnr-field-grow { flex: 1 1 240px; }
 .brsnr-field-inline { flex-direction: row; align-items: center; gap: 8px; min-width: 0; }

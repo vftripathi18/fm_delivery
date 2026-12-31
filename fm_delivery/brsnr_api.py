@@ -1654,6 +1654,7 @@ def _loss_register_sql():
     (
         SELECT
             m.name, m.name AS shipment, m.shipment_id, m.source,
+            m.state,
             COALESCE(h.current_hub, m.current_hub) AS current_hub,
             COALESCE(h.brsnr_status, m.brsnr_status) AS brsnr_status,
             COALESCE(h.brsnr_date, m.brsnr_date) AS brsnr_date,
@@ -1700,7 +1701,8 @@ def _sql(query, params):
 
 def _empty_summary():
     return {
-        "total": 0, "new": 0, "pending": 0, "cleared": 0,
+        "total": 0,
+        "total_amount": 0, "new": 0, "pending": 0, "cleared": 0,
         "clearance_percentage": 0, "due_soon": 0, "loss": 0,
         "loss_value": 0, "avg_aging": 0, "average_aging": 0,
         "watch": 0, "watch_value": 0, "critical": 0, "critical_value": 0,
@@ -1727,6 +1729,9 @@ def _empty_dashboard(identity, hubs, snapshot_date, latest_date, hub_options=Non
         "email": identity["email"],
         "hubs": hubs,
         "hub_options": hub_options or [],
+        "incharge_options": [],
+        "state_options": [],
+        "current_hub_options": [],
         "brsnr_date": snapshot_date,
         "latest_brsnr_date": latest_date,
         "summary": _empty_summary(),
@@ -1772,6 +1777,8 @@ def get_dashboard_data(
     to_date=None,
     hub=None,
     current_hub=None,
+    hub_incharge=None,
+    state=None,
     status=None,
     clearance_status=None,
     risk_level=None,
@@ -1852,6 +1859,95 @@ def get_dashboard_data(
         "rt": range_to,
         "tf": trend_from,
     }
+
+    assignment_where = [
+        "a.active = 1",
+        "(a.from_date IS NULL OR a.from_date <= %(d)s)",
+        "(a.to_date IS NULL OR a.to_date >= %(d)s)",
+        "i.active = 1",
+        "a.hub IN %(all_hubs)s",
+    ]
+    assignment_params = {**params, "all_hubs": tuple(authorized)}
+    if identity["type"] == "Incharge":
+        assignment_where.append("a.hub_incharge = %(incharge)s")
+        assignment_params["incharge"] = identity["name"]
+    assignment_rows = _sql(
+        f"""
+        SELECT DISTINCT a.hub_incharge, i.incharge_name, a.hub,
+            h.hub_name, h.hub_code
+        FROM `tab{ASSIGNMENT_DOCTYPE}` a
+        INNER JOIN `tab{INCHARGE_DOCTYPE}` i ON i.name = a.hub_incharge
+        INNER JOIN `tab{HUB_DOCTYPE}` h ON h.name = a.hub
+        WHERE {" AND ".join(assignment_where)}
+        ORDER BY i.incharge_name, a.hub
+        """,
+        assignment_params,
+    )
+    incharge_options = []
+    for row in assignment_rows:
+        if not any(item["name"] == row.hub_incharge for item in incharge_options):
+            incharge_options.append({
+                "name": row.hub_incharge,
+                "incharge_name": row.incharge_name,
+            })
+    assignment_rows = [row for row in assignment_rows if row.hub in selected]
+
+    state_params = {**params, "all_hubs": tuple(authorized)}
+    state_rows = _sql(
+        f"""
+        SELECT DISTINCT state
+        FROM `tab{SHIPMENT_DOCTYPE}`
+        WHERE source IN %(all_hubs)s
+            AND state IS NOT NULL AND TRIM(state) != ''
+        ORDER BY state
+        """,
+        state_params,
+    )
+    state_options = [row.state for row in state_rows if row.state]
+    current_hub_rows = _sql(
+        f"""
+        SELECT DISTINCT COALESCE(NULLIF(current_hub, ''), '(Unassigned)') AS current_hub
+        FROM `tab{HISTORY_DOCTYPE}`
+        WHERE brsnr_date = %(d)s AND source IN %(all_hubs)s
+        ORDER BY current_hub
+        """,
+        state_params,
+    )
+    current_hub_options = [row.current_hub for row in current_hub_rows]
+
+    incharge_values = _normalize_filter_list(hub_incharge)
+    if incharge_values:
+        valid_incharges = {item["name"] for item in incharge_options}
+        invalid_incharges = [value for value in incharge_values if value not in valid_incharges]
+        if invalid_incharges:
+            frappe.throw(_("Invalid hub incharge filter."), frappe.ValidationError)
+        incharge_hubs = sorted({
+            row.hub for row in assignment_rows if row.hub_incharge in incharge_values
+        })
+        if incharge_hubs:
+            params["incharge_hubs"] = tuple(incharge_hubs)
+            incharge_filter_sql = " AND x.source IN %(incharge_hubs)s"
+            loss_incharge_filter_sql = "l.source IN %(incharge_hubs)s"
+        else:
+            incharge_filter_sql = " AND 1 = 0"
+            loss_incharge_filter_sql = "1 = 0"
+    else:
+        incharge_filter_sql = ""
+        loss_incharge_filter_sql = ""
+
+    state_values = _normalize_filter_list(state)
+    if state_values:
+        valid_states = set(state_options)
+        invalid_states = [value for value in state_values if value not in valid_states]
+        if invalid_states:
+            frappe.throw(_("Invalid state filter."), frappe.ValidationError)
+        params["states"] = tuple(state_values)
+        state_filter_sql = " AND s.state IN %(states)s"
+        loss_state_filter_sql = "l.state IN %(states)s"
+    else:
+        state_filter_sql = ""
+        loss_state_filter_sql = ""
+
     if status_values:
         params["status"] = tuple(status_values)
     if clearance_values:
@@ -1885,9 +1981,14 @@ def get_dashboard_data(
     snapshot_filter_sql = (
         f"{status_filter_sql}{clearance_filter_sql}"
         f"{risk_filter_sql}{current_hub_filter_sql}{search_filter_sql}"
+        f"{incharge_filter_sql}{state_filter_sql}"
     )
 
     loss_filters = []
+    if loss_incharge_filter_sql:
+        loss_filters.append(loss_incharge_filter_sql)
+    if loss_state_filter_sql:
+        loss_filters.append(loss_state_filter_sql)
     if status_values:
         loss_filters.append("l.brsnr_status IN %(status)s")
     if clearance_values and "Loss" not in clearance_values:
@@ -1912,9 +2013,10 @@ def get_dashboard_data(
     snap = _sql(
         f"""
         SELECT
-            COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN 1 ELSE 0 END), 0) AS total,
             COALESCE(SUM(CASE WHEN x.brsnr_status = 'Pending' THEN 1 ELSE 0 END), 0) AS pending_count,
             COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN 1 ELSE 0 END), 0) AS open_count,
+            COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS open_amount,
             COALESCE(SUM(CASE WHEN x.clearance_status = 'Due Soon' THEN 1 ELSE 0 END), 0) AS due_soon,
             COALESCE(AVG(x.aging), 0) AS avg_aging
         FROM {_SNAP_ONE}
@@ -1996,6 +2098,7 @@ def get_dashboard_data(
 
     summary = {
         "total": cint(snap.get("total")),
+        "total_amount": round(flt(snap.get("open_amount")), 2),
         "new": events.get("New", 0),
         "pending": cint(snap.get("pending_count")),
         "cleared": cleared_range,
@@ -2093,7 +2196,7 @@ def get_dashboard_data(
         return _sql(
             f"""
             SELECT {group_expression} AS hub,
-                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN 1 ELSE 0 END), 0) AS total,
                 COALESCE(SUM(CASE WHEN x.brsnr_status = 'New' THEN 1 ELSE 0 END), 0) AS new_count,
                 COALESCE(SUM(CASE WHEN x.brsnr_status = 'Pending' THEN 1 ELSE 0 END), 0) AS pending_count,
                 COALESCE(SUM(CASE WHEN x.brsnr_status = 'Cleared' THEN 1 ELSE 0 END), 0) AS cleared_count,
@@ -2106,7 +2209,7 @@ def get_dashboard_data(
                 COALESCE(SUM(CASE WHEN x.clearance_status = 'Due Soon' THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS due_soon_amount,
                 COALESCE(SUM(CASE WHEN x.risk_level = 'Watch' THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS watch_amount,
                 COALESCE(SUM(CASE WHEN x.risk_level = 'Critical' THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS critical_amount,
-                COALESCE(SUM(COALESCE(x.total_price, 0)), 0) AS total_amount,
+                COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS total_amount,
                 COALESCE(AVG(x.aging), 0) AS avg_aging
             FROM {_SNAP_ONE}
             LEFT JOIN `tab{SHIPMENT_DOCTYPE}` s ON s.name = x.shipment
@@ -2278,28 +2381,6 @@ def get_dashboard_data(
     ) if source_scorecard_totals["total"] else 0
     source_scorecard_totals["loss_value"] = source_scorecard_totals["loss_amount"]
 
-    assignment_where = [
-        "a.active = 1",
-        "(a.from_date IS NULL OR a.from_date <= %(d)s)",
-        "(a.to_date IS NULL OR a.to_date >= %(d)s)",
-        "i.active = 1",
-        "a.hub IN %(hubs)s",
-    ]
-    if identity["type"] == "Incharge":
-        assignment_where.append("a.hub_incharge = %(incharge)s")
-        params["incharge"] = identity["name"]
-    assignment_rows = _sql(
-        f"""
-        SELECT DISTINCT a.hub_incharge, i.incharge_name, a.hub,
-            h.hub_name, h.hub_code
-        FROM `tab{ASSIGNMENT_DOCTYPE}` a
-        INNER JOIN `tab{INCHARGE_DOCTYPE}` i ON i.name = a.hub_incharge
-        INNER JOIN `tab{HUB_DOCTYPE}` h ON h.name = a.hub
-        WHERE {" AND ".join(assignment_where)}
-        ORDER BY i.incharge_name, a.hub
-        """,
-        params,
-    )
     assignment_owner = {}
     incharge_data = {}
     for row in assignment_rows:
@@ -2383,6 +2464,12 @@ def get_dashboard_data(
     incharge_scorecard.sort(
         key=lambda row: (row["incharge"] is None, row["incharge_name"].lower())
     )
+    if incharge_values:
+        selected_incharges = set(incharge_values)
+        incharge_scorecard = [
+            row for row in incharge_scorecard
+            if row["incharge"] in selected_incharges
+        ]
     incharge_scorecard_totals = {
         field: source_scorecard_totals[field]
         for field in score_fields + ("loss_count", "loss_amount")
@@ -2452,6 +2539,9 @@ def get_dashboard_data(
         "hubs": selected,
         "all_authorized_hubs": authorized,
         "hub_options": options,
+        "incharge_options": incharge_options,
+        "state_options": state_options,
+        "current_hub_options": current_hub_options,
         "assignments": assignments if identity["type"] == "Incharge" else [],
         "brsnr_date": snapshot_date,
         "latest_brsnr_date": latest_date,
@@ -2460,6 +2550,8 @@ def get_dashboard_data(
             "to_date": range_to,
             "hub": hub,
             "current_hub": current_hub,
+            "hub_incharge": hub_incharge,
+            "state": state,
             "status": status,
             "clearance_status": clearance_status,
             "risk_level": risk_level,

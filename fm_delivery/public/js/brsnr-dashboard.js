@@ -38,6 +38,24 @@ frappe.ready(function () {
     );
   };
 
+  function selectedValues(select) {
+    return Array.prototype.filter.call(
+      select.options,
+      function (option) {
+        return option.selected && option.value;
+      }
+    ).map(function (option) {
+      return option.value;
+    });
+  }
+
+  function setSelectedValues(select, values) {
+    var selected = Array.isArray(values) ? values : values ? [values] : [];
+    Array.prototype.forEach.call(select.options, function (option) {
+      option.selected = selected.indexOf(option.value) >= 0;
+    });
+  }
+
   /* =============================== UTILS =============================== */
 
   var U = {
@@ -287,7 +305,7 @@ frappe.ready(function () {
           v !== null &&
           v !== ""
         ) {
-          body.set(k, v);
+          body.set(k, Array.isArray(v) ? JSON.stringify(v) : v);
         }
       });
 
@@ -408,14 +426,17 @@ frappe.ready(function () {
     f: {
       from: "",
       to: "",
-      hub: "",
-      currentHub: "",
-      status: "",
-      clearance: "",
-      riskLevel: "",
+      hub: [],
+      currentHub: [],
+      hubIncharge: [],
+      state: [],
+      status: [],
+      clearance: [],
+      riskLevel: [],
       search: "",
       range: ""
     },
+    showAmounts: false,
 
     ship: {
       page: 1,
@@ -1641,6 +1662,8 @@ frappe.ready(function () {
     var a = {
       hub: S.f.hub,
       current_hub: S.f.currentHub,
+      hub_incharge: S.f.hubIncharge,
+      state: S.f.state,
       from_date: S.f.from,
       to_date: S.f.to,
       status: S.f.status,
@@ -1692,6 +1715,8 @@ frappe.ready(function () {
     return JSON.stringify({
       hub: S.f.hub,
       currentHub: S.f.currentHub,
+      hubIncharge: S.f.hubIncharge,
+      state: S.f.state,
       from: S.f.from,
       to: S.f.to,
       status: S.f.status,
@@ -1998,7 +2023,7 @@ frappe.ready(function () {
       byId(
         "brsnr-kpis"
       ),
-      7
+    8
     );
 
     return needBase()
@@ -2024,7 +2049,7 @@ frappe.ready(function () {
               s.total
             ),
             sub:
-              "Current snapshot"
+              "New + Pending"
           }),
 
           R.kpi({
@@ -2091,7 +2116,17 @@ frappe.ready(function () {
             tone: "ok",
             sub:
               "Cleared ÷ (Cleared + open)"
-          })
+          }),
+
+          S.showAmounts
+            ? R.kpi({
+                label: "Total BRSNR Amount",
+                value: U.moneyShort(s.total_amount),
+                tone: "info",
+                sub: "New + Pending amount"
+              })
+            : "",
+
         ].join("");
 
         renderOverviewCharts(d);
@@ -3296,6 +3331,7 @@ frappe.ready(function () {
     ["Shipment ID", "shipment_id"],
     ["Casper ID", "casper_id"],
     ["Partner", "partner"],
+    ["State", "state"],
     ["Source", "source"],
     ["Current Hub", "current_hub"],
     ["BRSNR Status", "brsnr_status"],
@@ -3312,6 +3348,7 @@ frappe.ready(function () {
 
   var COLS_LOSS = [
     ["Shipment ID", "shipment_id"],
+    ["State", "state"],
     ["Source", "source"],
     ["Current Hub", "current_hub"],
     ["BRSNR Month", "brsnr_month"],
@@ -3323,6 +3360,7 @@ frappe.ready(function () {
 
   var COLS_RISK = [
     ["Shipment ID", "shipment_id"],
+    ["State", "state"],
     ["Source", "source"],
     ["Current Hub", "current_hub"],
     ["Aging", "aging"],
@@ -3364,23 +3402,27 @@ frappe.ready(function () {
     ["Amount", "amount"]
   ];
 
-  L.reports = function () {
-    var hub =
-      S.f.hub ||
-      (
-        S.session &&
-        S.session.role ===
-          "Director"
-          ? "all hubs"
-          : "your assigned hubs"
-      );
+  var COLS_STATE = [
+    ["State", "state"],
+    ["New Count", "new_count"], ["New Amount", "new_amount"],
+    ["Pending Count", "pending_count"], ["Pending Amount", "pending_amount"],
+    ["Total Shipments", "total"], ["Total Shipment Value", "total_amount"]
+  ];
 
+  var COLS_STATE_HUB = [
+    ["State", "state"],
+    ["Source Hub", "source_hub"],
+    ["New Count", "new_count"], ["New Amount", "new_amount"],
+    ["Pending Count", "pending_count"], ["Pending Amount", "pending_amount"],
+    ["Total Shipments", "total"], ["Total Shipment Value", "total_amount"]
+  ];
+
+  L.reports = function () {
     byId(
       "brsnr-report-note"
     ).textContent =
-      "Reports use the current hub filter (" +
-      hub +
-      "), current-hub, status, clearance and search filters. The snapshot date " +
+      "Reports use all selected date, hub, hub incharge, state, current-hub, " +
+      "status, clearance, risk and search filters. The snapshot date " +
       "defaults to the latest available snapshot. Full report rows are fetched " +
       "in authorized pages. " +
       "Historical-comparison export is not available; use the comparison in History.";
@@ -3505,6 +3547,80 @@ frappe.ready(function () {
       });
     }
 
+    if (key.indexOf("director") >= 0) {
+      return needBase().then(function (d) {
+        var s = d.summary || {};
+        var totals = d.source_scorecard_totals || {};
+        var risks = d.risk_summary || {};
+        return {
+          d: d,
+          cols: COLS_SUMMARY,
+          rows: [
+            { metric: "Total shipments (New + Pending)", count: s.total, amount: s.total_amount },
+            { metric: "New", count: s["new"], amount: totals.new_amount },
+            { metric: "Pending", count: s.pending, amount: totals.pending_amount },
+            { metric: "Cleared", count: s.cleared, amount: totals.cleared_amount },
+            { metric: "Due Soon", count: s.due_soon, amount: totals.due_soon_amount },
+            { metric: "Watch", count: risks.Watch && risks.Watch.count, amount: risks.Watch && risks.Watch.amount },
+            { metric: "Critical", count: risks.Critical && risks.Critical.count, amount: risks.Critical && risks.Critical.amount },
+            { metric: "Loss", count: risks.Loss && risks.Loss.count, amount: risks.Loss && risks.Loss.amount }
+          ]
+        };
+      });
+    }
+
+    if (key === "state-wise" || key === "state-wise-hub-wise") {
+      return fetchAllRecords({
+        sort_by: "shipment_id",
+        sort_order: "asc"
+      }).then(function (r) {
+        var grouped = {};
+        r.rows.forEach(function (row) {
+          var state = row.state || "(Unspecified)";
+          var sourceHub = row.source || "(Unassigned)";
+          var keyParts = key === "state-wise-hub-wise"
+            ? [state, sourceHub]
+            : [state];
+          var groupKey = JSON.stringify(keyParts);
+          var group = grouped[groupKey] || (grouped[groupKey] = {
+            state: state,
+            source_hub: sourceHub,
+            new_count: 0,
+            new_amount: 0,
+            pending_count: 0,
+            pending_amount: 0,
+            total: 0,
+            total_amount: 0
+          });
+          if (row.brsnr_status === "New") {
+            group.new_count += 1;
+            group.new_amount += Number(row.total_price || 0);
+          } else if (row.brsnr_status === "Pending") {
+            group.pending_count += 1;
+            group.pending_amount += Number(row.total_price || 0);
+          }
+          if (row.brsnr_status === "New" || row.brsnr_status === "Pending") {
+            group.total += 1;
+            group.total_amount += Number(row.total_price || 0);
+          }
+        });
+        r.cols = key === "state-wise-hub-wise" ? COLS_STATE_HUB : COLS_STATE;
+        r.rows = Object.keys(grouped).map(function (groupKey) {
+          var row = grouped[groupKey];
+          row.new_amount = Math.round(row.new_amount * 100) / 100;
+          row.pending_amount = Math.round(row.pending_amount * 100) / 100;
+          row.total_amount = row.new_amount + row.pending_amount;
+          return row;
+        }).filter(function (row) {
+          return row.total > 0;
+        }).sort(function (a, b) {
+          return String(a.state).localeCompare(String(b.state)) ||
+            String(a.source_hub).localeCompare(String(b.source_hub));
+        });
+        return r;
+      });
+    }
+
     if (key.indexOf("summary") >= 0) {
       return needBase().then(function (d) {
         var s = d.summary || {};
@@ -3513,15 +3629,15 @@ frappe.ready(function () {
           d: d,
           cols: COLS_SUMMARY,
           rows: [
-            { metric: "Total shipments", count: s.total, amount: null },
-            { metric: "New", count: s["new"], amount: null },
-            { metric: "Pending", count: s.pending, amount: null },
+            { metric: "Total shipments (New + Pending)", count: s.total, amount: s.total_amount },
+            { metric: "New", count: s["new"], amount: d.source_scorecard_totals && d.source_scorecard_totals.new_amount },
+            { metric: "Pending", count: s.pending, amount: d.source_scorecard_totals && d.source_scorecard_totals.pending_amount },
             { metric: "Cleared", count: s.cleared, amount: null },
             { metric: "Due Soon", count: s.due_soon, amount: null },
             { metric: "Watch", count: risks.Watch && risks.Watch.count, amount: risks.Watch && risks.Watch.amount },
             { metric: "Critical", count: risks.Critical && risks.Critical.count, amount: risks.Critical && risks.Critical.amount },
             { metric: "Loss", count: risks.Loss && risks.Loss.count, amount: risks.Loss && risks.Loss.amount },
-            { metric: "Total shipment value", count: null, amount: d.hub_scorecard_totals && d.hub_scorecard_totals.total_amount }
+            { metric: "Total shipment value (New + Pending)", count: s.total, amount: s.total_amount }
           ]
         };
       });
@@ -3576,11 +3692,11 @@ frappe.ready(function () {
     var extra = {};
 
     if (key === "pending") {
-      extra.status = "Pending";
+      extra.status = ["Pending"];
     } else if (key === "new") {
-      extra.status = "New";
+      extra.status = ["New"];
     } else if (key === "cleared") {
-      extra.status = "Cleared";
+      extra.status = ["Cleared"];
     } else {
       extra.status = S.f.status;
       extra.clearance_status = S.f.clearance;
@@ -3626,8 +3742,11 @@ frappe.ready(function () {
       if (!totalRow && !r.hasSummaryRows && rows.length && r.cols !== COLS_SUMMARY) {
         totalRow = {};
         r.cols.forEach(function (col) {
-          if (col[1] === "shipment_id" || col[1] === "hub" || col[1] === "incharge_name") {
+          if (col[1] === "shipment_id" || col[1] === "hub" ||
+              col[1] === "incharge_name" || col[1] === "state") {
             totalRow[col[1]] = "TOTAL (" + rows.length + ")";
+          } else if (col[1] === "source_hub") {
+            totalRow[col[1]] = "";
           } else if (col[1] === "total" || col[1].endsWith("_count")) {
             totalRow[col[1]] = rows.reduce(function (sum, row) {
               return sum + Number(row[col[1]] || 0);
@@ -3647,6 +3766,10 @@ frappe.ready(function () {
         }
         if (totalRow.incharge_name !== undefined || r.cols === COLS_INCHARGE) {
           totalRow.incharge_name = "Grand Total";
+        }
+        if (totalRow.state !== undefined) {
+          totalRow.state = "Grand Total";
+          totalRow.source_hub = "";
         }
         matrix.push(r.cols.map(function (col) {
           return totalRow[col[1]];
@@ -3845,14 +3968,7 @@ frappe.ready(function () {
     var select = byId("brsnr-hub");
     if (!select) return;
 
-    var current = S.f.hub;
-    var allLabel =
-      S.session && S.session.role === "Director"
-        ? "All hubs"
-        : "All assigned hubs";
-
     select.innerHTML =
-      '<option value="">' + U.esc(allLabel) + "</option>" +
       (options || []).map(function (o) {
         var name = o.name || o.hub || "";
         return (
@@ -3862,16 +3978,15 @@ frappe.ready(function () {
         );
       }).join("");
 
-    select.value = current;
+    setSelectedValues(select, S.f.hub);
   }
 
-  function renderCurrentHubOptions(scorecard) {
+  function renderCurrentHubOptions(options) {
     var select = byId("brsnr-current-hub");
     if (!select) return;
 
-    var current = S.f.currentHub;
-    var hubs = (scorecard || []).map(function (row) {
-      return row.hub;
+    var hubs = (options || []).map(function (option) {
+      return typeof option === "string" ? option : option.hub;
     }).filter(function (hub, index, rows) {
       return hub && rows.indexOf(hub) === index;
     }).sort(function (a, b) {
@@ -3879,12 +3994,31 @@ frappe.ready(function () {
     });
 
     select.innerHTML =
-      '<option value="">All current hubs</option>' +
       hubs.map(function (hub) {
         return '<option value="' + U.esc(hub) + '">' +
           U.esc(hub) + "</option>";
       }).join("");
-    select.value = current;
+    setSelectedValues(select, S.f.currentHub);
+  }
+
+  function renderInchargeOptions(options) {
+    var select = byId("brsnr-incharge");
+    if (!select) return;
+    select.innerHTML = (options || []).map(function (option) {
+      return '<option value="' + U.esc(option.name) + '">' +
+        U.esc(option.incharge_name || option.name) + "</option>";
+    }).join("");
+    setSelectedValues(select, S.f.hubIncharge);
+  }
+
+  function renderStateOptions(options) {
+    var select = byId("brsnr-state");
+    if (!select) return;
+    select.innerHTML = (options || []).map(function (state) {
+      return '<option value="' + U.esc(state) + '">' +
+        U.esc(state) + "</option>";
+    }).join("");
+    setSelectedValues(select, S.f.state);
   }
 
   function updateNavCounts(d) {
@@ -3908,7 +4042,9 @@ frappe.ready(function () {
     if (snapshot) {
       snapshot.textContent = U.date(d && d.brsnr_date);
     }
-    renderCurrentHubOptions(d && d.hub_scorecard);
+    renderCurrentHubOptions(d && d.current_hub_options);
+    renderInchargeOptions(d && d.incharge_options);
+    renderStateOptions(d && d.state_options);
   }
 
   function renderOverviewPanels(d) {
@@ -3965,31 +4101,28 @@ frappe.ready(function () {
 
   var Filters = {
     read: function () {
-      var previous = [
-        S.f.from, S.f.to, S.f.hub, S.f.currentHub,
-        S.f.status, S.f.clearance, S.f.search
-      ].join("|");
       S.f.from = byId("brsnr-from").value;
       S.f.to = byId("brsnr-to").value;
-      S.f.hub = byId("brsnr-hub").value;
-      S.f.currentHub = byId("brsnr-current-hub").value;
-      S.f.status = byId("brsnr-status").value;
-      S.f.clearance = byId("brsnr-clearance").value;
+      S.f.hub = selectedValues(byId("brsnr-hub"));
+      S.f.currentHub = selectedValues(byId("brsnr-current-hub"));
+      S.f.hubIncharge = selectedValues(byId("brsnr-incharge"));
+      S.f.state = selectedValues(byId("brsnr-state"));
+      S.f.status = selectedValues(byId("brsnr-status"));
+      S.f.clearance = selectedValues(byId("brsnr-clearance"));
+      S.f.riskLevel = selectedValues(byId("brsnr-risk"));
       S.f.search = byId("brsnr-search").value.trim();
-      var current = [
-        S.f.from, S.f.to, S.f.hub, S.f.currentHub,
-        S.f.status, S.f.clearance, S.f.search
-      ].join("|");
-      if (previous !== current) S.f.riskLevel = "";
     },
 
     write: function () {
       byId("brsnr-from").value = S.f.from;
       byId("brsnr-to").value = S.f.to;
-      byId("brsnr-hub").value = S.f.hub;
-      byId("brsnr-current-hub").value = S.f.currentHub;
-      byId("brsnr-status").value = S.f.status;
-      byId("brsnr-clearance").value = S.f.clearance;
+      setSelectedValues(byId("brsnr-hub"), S.f.hub);
+      setSelectedValues(byId("brsnr-current-hub"), S.f.currentHub);
+      setSelectedValues(byId("brsnr-incharge"), S.f.hubIncharge);
+      setSelectedValues(byId("brsnr-state"), S.f.state);
+      setSelectedValues(byId("brsnr-status"), S.f.status);
+      setSelectedValues(byId("brsnr-clearance"), S.f.clearance);
+      setSelectedValues(byId("brsnr-risk"), S.f.riskLevel);
       byId("brsnr-search").value = S.f.search;
 
       qsa("#brsnr-quick [data-range]").forEach(function (button) {
@@ -4012,11 +4145,13 @@ frappe.ready(function () {
       S.f = {
         from: "",
         to: "",
-        hub: "",
-        currentHub: "",
-        status: "",
-        clearance: "",
-        riskLevel: "",
+        hub: [],
+        currentHub: [],
+        hubIncharge: [],
+        state: [],
+        status: [],
+        clearance: [],
+        riskLevel: [],
         search: "",
         range: ""
       };
@@ -4062,7 +4197,7 @@ frappe.ready(function () {
   function renderKpisFromSummary(target, summary) {
     var s = summary || {};
     byId(target).innerHTML = [
-      R.kpi({ label: "Total", value: U.num(s.total), sub: "Current snapshot" }),
+      R.kpi({ label: "Total", value: U.num(s.total), sub: "New + Pending" }),
       R.kpi({ label: "New", value: U.num(s["new"]), tone: "info" }),
       R.kpi({ label: "Pending", value: U.num(s.pending), tone: "warn" }),
       R.kpi({ label: "Cleared", value: U.num(s.cleared), tone: "ok" }),
@@ -4078,7 +4213,15 @@ frappe.ready(function () {
         value: U.dec(s.clearance_percentage, 1) + "%",
         tone: "ok",
         sub: "Cleared ÷ (Cleared + open)"
-      })
+      }),
+      S.showAmounts
+        ? R.kpi({
+            label: "Total BRSNR Amount",
+            value: U.moneyShort(s.total_amount),
+            tone: "info",
+            sub: "Current filtered snapshot"
+          })
+        : ""
     ].join("");
   }
 
@@ -4397,6 +4540,13 @@ frappe.ready(function () {
 
   /* =============================== EVENTS =============================== */
   function bind() {
+    try {
+      S.showAmounts = localStorage.getItem("brsnr_show_amounts") === "1";
+    } catch (e) {
+      S.showAmounts = false;
+    }
+    byId("brsnr-show-amounts").checked = S.showAmounts;
+
     // navigation (delegated)
     byId("brsnr-nav").addEventListener("click", function (e) {
       var b = e.target.closest(".brsnr-nav-item");
@@ -4647,6 +4797,16 @@ frappe.ready(function () {
         "click",
         Filters.reset
       );
+
+    byId("brsnr-show-amounts").addEventListener("change", function () {
+      S.showAmounts = this.checked;
+      try {
+        localStorage.setItem("brsnr_show_amounts", S.showAmounts ? "1" : "0");
+      } catch (e) {
+        toast("Could not save the amount display preference.", "info");
+      }
+      App.refresh();
+    });
 
     byId("brsnr-refresh")
       .addEventListener(
