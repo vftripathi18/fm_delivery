@@ -1560,7 +1560,39 @@ def logout_portal(token=None):
 def get_portal_session(token=None):
     """Validate a stored token and return the caller's identity/scope (page reload)."""
     identity = require_portal_identity(token)
-    _hubs, assignments, options = get_authorized_hubs(identity, today())
+    hubs, assignments, options = get_authorized_hubs(identity, today())
+    incharges = _sql(
+        f"""
+        SELECT DISTINCT i.name, i.incharge_name
+        FROM `tab{ASSIGNMENT_DOCTYPE}` a
+        INNER JOIN `tab{INCHARGE_DOCTYPE}` i ON i.name = a.hub_incharge
+        WHERE a.hub IN %(hubs)s AND a.active = 1 AND i.active = 1
+        AND (a.from_date IS NULL OR a.from_date <= %(d)s)
+        AND (a.to_date IS NULL OR a.to_date >= %(d)s)
+        ORDER BY i.incharge_name
+        """,
+        {"hubs": tuple(hubs or [""]), "d": today()},
+    )
+    states = _sql(
+        f"""
+        SELECT DISTINCT state FROM `tab{SHIPMENT_DOCTYPE}`
+        WHERE source IN %(hubs)s AND state IS NOT NULL AND TRIM(state) != ''
+        ORDER BY state
+        """,
+        {"hubs": tuple(hubs or [""])},
+    )
+    current_hubs = _sql(
+        f"""
+        SELECT DISTINCT COALESCE(NULLIF(current_hub, ''), '(Unassigned)') AS current_hub
+        FROM `tab{HISTORY_DOCTYPE}`
+        WHERE source IN %(hubs)s AND brsnr_date = (
+            SELECT MAX(brsnr_date) FROM `tab{HISTORY_DOCTYPE}`
+            WHERE source IN %(hubs)s
+        )
+        ORDER BY current_hub
+        """,
+        {"hubs": tuple(hubs or [""])},
+    )
     return {
         "success": True,
         "role": identity["type"],
@@ -1569,6 +1601,9 @@ def get_portal_session(token=None):
         "email": identity["email"],
         "assignments": assignments,
         "hub_options": options,
+        "incharge_options": [dict(row) for row in incharges],
+        "state_options": [row.state for row in states],
+        "current_hub_options": [row.current_hub for row in current_hubs],
     }
 
 
@@ -1730,8 +1765,10 @@ def _empty_dashboard(identity, hubs, snapshot_date, latest_date, hub_options=Non
         "hubs": hubs,
         "hub_options": hub_options or [],
         "incharge_options": [],
+        "hub_incharge_map": {},
         "state_options": [],
         "current_hub_options": [],
+        "previous_brsnr_date": None,
         "brsnr_date": snapshot_date,
         "latest_brsnr_date": latest_date,
         "summary": _empty_summary(),
@@ -1847,6 +1884,17 @@ def get_dashboard_data(
             frappe.throw(_("You are not authorized for the selected hub."), frappe.PermissionError)
 
     snapshot_date = getdate(snapshot_date)
+    previous_date_rows = _sql(
+        f"""
+        SELECT MAX(brsnr_date) AS brsnr_date
+        FROM `tab{HISTORY_DOCTYPE}`
+        WHERE brsnr_date < %(d)s AND source IN %(hubs)s
+        """,
+        {"d": snapshot_date, "hubs": tuple(selected)},
+    )
+    previous_brsnr_date = (
+        previous_date_rows[0].brsnr_date if previous_date_rows else None
+    )
     range_to = snapshot_date
     range_from = min(from_req or snapshot_date, range_to)
     trend_from = range_from if from_req else snapshot_date - timedelta(days=DEFAULT_TREND_DAYS - 1)
@@ -1891,6 +1939,11 @@ def get_dashboard_data(
                 "incharge_name": row.incharge_name,
             })
     assignment_rows = [row for row in assignment_rows if row.hub in selected]
+    hub_incharge_map = {}
+    for row in assignment_rows:
+        hub_incharge_map.setdefault(row.hub, [])
+        if row.hub_incharge not in hub_incharge_map[row.hub]:
+            hub_incharge_map[row.hub].append(row.hub_incharge)
 
     state_params = {**params, "all_hubs": tuple(authorized)}
     state_rows = _sql(
@@ -2540,11 +2593,13 @@ def get_dashboard_data(
         "all_authorized_hubs": authorized,
         "hub_options": options,
         "incharge_options": incharge_options,
+        "hub_incharge_map": hub_incharge_map,
         "state_options": state_options,
         "current_hub_options": current_hub_options,
         "assignments": assignments if identity["type"] == "Incharge" else [],
         "brsnr_date": snapshot_date,
         "latest_brsnr_date": latest_date,
+        "previous_brsnr_date": previous_brsnr_date,
         "filters": {
             "from_date": range_from,
             "to_date": range_to,

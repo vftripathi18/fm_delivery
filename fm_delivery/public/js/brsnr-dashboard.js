@@ -49,12 +49,77 @@ frappe.ready(function () {
     });
   }
 
+  function valueList(values) {
+    return Array.isArray(values) ? values : values ? [values] : [];
+  }
+
   function setSelectedValues(select, values) {
-    var selected = Array.isArray(values) ? values : values ? [values] : [];
+    var selected = valueList(values);
     Array.prototype.forEach.call(select.options, function (option) {
       option.selected = selected.indexOf(option.value) >= 0;
     });
+    MultiSelect.refresh(select);
   }
+
+  var MultiSelect = {
+    placeholder: function (select) {
+      return {
+        "brsnr-hub": "All hubs",
+        "brsnr-incharge": "All incharges",
+        "brsnr-state": "All states",
+        "brsnr-current-hub": "All current hubs",
+        "brsnr-status": "All statuses",
+        "brsnr-clearance": "All clearances",
+        "brsnr-risk": "All risk levels"
+      }[select.id] || "All";
+    },
+
+    refresh: function (select) {
+      if (!select || !select.multiple) return;
+      var widget = select.parentElement.querySelector(
+        '.brsnr-multiselect[data-for="' + select.id + '"]'
+      );
+      if (!widget) {
+        widget = document.createElement("div");
+        widget.className = "brsnr-multiselect";
+        widget.setAttribute("data-for", select.id);
+        select.parentElement.insertBefore(widget, select);
+      }
+
+      var selected = Array.prototype.filter.call(select.options, function (option) {
+        return option.selected;
+      });
+      var caption = selected.length
+        ? selected[0].textContent + (selected.length > 1 ? " +" + (selected.length - 1) : "")
+        : MultiSelect.placeholder(select);
+      var optionRows = Array.prototype.map.call(select.options, function (option, index) {
+        return '<label class="brsnr-ms-option"><input type="checkbox" data-ms-option="' +
+          index + '"' + (option.selected ? " checked" : "") + "><span>" +
+          U.esc(option.textContent) + "</span></label>";
+      }).join("");
+
+      widget.innerHTML =
+        '<button type="button" class="brsnr-ms-trigger" data-ms-toggle aria-haspopup="true" aria-expanded="false">' +
+        '<span>' + U.esc(caption) + '</span><span class="brsnr-ms-chevron" aria-hidden="true"></span></button>' +
+        '<div class="brsnr-ms-menu" hidden>' +
+        '<input type="search" class="brsnr-ms-search" data-ms-search placeholder="Search..." aria-label="Search options">' +
+        '<div class="brsnr-ms-options">' + (optionRows || '<span class="brsnr-ms-empty">No options available</span>') + '</div>' +
+        '<div class="brsnr-ms-actions"><button type="button" data-ms-all>Select all</button>' +
+        '<button type="button" data-ms-clear>Clear</button></div></div>';
+      select.hidden = true;
+      select.setAttribute("aria-hidden", "true");
+    },
+
+    caption: function (widget, select) {
+      var selected = Array.prototype.filter.call(select.options, function (option) {
+        return option.selected;
+      });
+      var text = selected.length
+        ? selected[0].textContent + (selected.length > 1 ? " +" + (selected.length - 1) : "")
+        : MultiSelect.placeholder(select);
+      widget.querySelector(".brsnr-ms-trigger span").textContent = text;
+    }
+  };
 
   /* =============================== UTILS =============================== */
 
@@ -3404,17 +3469,26 @@ frappe.ready(function () {
 
   var COLS_STATE = [
     ["State", "state"],
-    ["New Count", "new_count"], ["New Amount", "new_amount"],
-    ["Pending Count", "pending_count"], ["Pending Amount", "pending_amount"],
-    ["Total Shipments", "total"], ["Total Shipment Value", "total_amount"]
+    ["Previous Total Shipments", "previous_count"],
+    ["Previous Total Amount", "previous_amount"],
+    ["Current Total Shipments", "current_count"],
+    ["Current Total Amount", "current_amount"],
+    ["Diff. Total Shipments", "diff_count"],
+    ["Diff. Total Amount", "diff_amount"],
+    ["Percentage %", "percentage"]
   ];
 
   var COLS_STATE_HUB = [
     ["State", "state"],
-    ["Source Hub", "source_hub"],
-    ["New Count", "new_count"], ["New Amount", "new_amount"],
-    ["Pending Count", "pending_count"], ["Pending Amount", "pending_amount"],
-    ["Total Shipments", "total"], ["Total Shipment Value", "total_amount"]
+    ["Hub Name", "hub_name"],
+    ["Name", "name"],
+    ["Previous Total Shipments", "previous_count"],
+    ["Previous Total Amount", "previous_amount"],
+    ["Current Total Shipments", "current_count"],
+    ["Current Total Amount", "current_amount"],
+    ["Diff. Total Shipments", "diff_count"],
+    ["Diff. Total Amount", "diff_amount"],
+    ["Percentage %", "percentage"]
   ];
 
   L.reports = function () {
@@ -3525,6 +3599,130 @@ frappe.ready(function () {
     return next();
   }
 
+  function fetchSnapshotRecords(date, hubs, statuses) {
+    if (!date) return Promise.resolve([]);
+    return fetchAllRecords({
+      brsnr_date: date,
+      from_date: date,
+      to_date: date,
+      hub: hubs,
+      hub_incharge: [],
+      status: statuses
+    }).then(function (result) {
+      return result.rows || [];
+    });
+  }
+
+  function buildComparisonRows(currentRows, previousRows, reportKey, data) {
+    var byHub = {};
+    var inchargesByHub = {};
+    var inchargeNames = {};
+    (data.incharge_options || []).forEach(function (item) {
+      inchargeNames[item.name] = item.incharge_name || item.name;
+    });
+    Object.keys(data.hub_incharge_map || {}).forEach(function (hub) {
+      inchargesByHub[hub] = (data.hub_incharge_map[hub] || []).map(function (name) {
+        return inchargeNames[name] || name;
+      });
+    });
+
+    function accumulate(rows, fieldCount, fieldAmount) {
+      rows.forEach(function (record) {
+        if (record.brsnr_status !== "New" && record.brsnr_status !== "Pending") return;
+        var state = record.state || "(Unspecified)";
+        var source = record.source || "(Unassigned)";
+        var key = JSON.stringify([state, source]);
+        var row = byHub[key] || (byHub[key] = {
+          state: state,
+          source_hub: source,
+          hub_name: record.hub_name || source,
+          name: (inchargesByHub[source] || []).join(", "),
+          previous_count: 0,
+          previous_amount: 0,
+          current_count: 0,
+          current_amount: 0
+        });
+        row[fieldCount] += 1;
+        row[fieldAmount] += Number(record.total_price || 0);
+      });
+    }
+
+    accumulate(previousRows, "previous_count", "previous_amount");
+    accumulate(currentRows, "current_count", "current_amount");
+
+    var hubRows = Object.keys(byHub).map(function (key) {
+      var row = byHub[key];
+      row.previous_amount = Math.round(row.previous_amount * 100) / 100;
+      row.current_amount = Math.round(row.current_amount * 100) / 100;
+      row.diff_count = row.current_count - row.previous_count;
+      row.diff_amount = Math.round((row.current_amount - row.previous_amount) * 100) / 100;
+      return row;
+    });
+    var totalCurrentAmount = hubRows.reduce(function (sum, row) {
+      return sum + row.current_amount;
+    }, 0);
+    hubRows.forEach(function (row) {
+      row.percentage = totalCurrentAmount
+        ? Math.round(row.current_amount / totalCurrentAmount * 10000) / 100
+        : 0;
+    });
+
+    var rows = hubRows;
+    if (reportKey === "state-wise") {
+      var byState = {};
+      hubRows.forEach(function (row) {
+        var stateRow = byState[row.state] || (byState[row.state] = {
+          state: row.state,
+          previous_count: 0,
+          previous_amount: 0,
+          current_count: 0,
+          current_amount: 0
+        });
+        stateRow.previous_count += row.previous_count;
+        stateRow.previous_amount += row.previous_amount;
+        stateRow.current_count += row.current_count;
+        stateRow.current_amount += row.current_amount;
+      });
+      rows = Object.keys(byState).map(function (state) {
+        var row = byState[state];
+        row.previous_amount = Math.round(row.previous_amount * 100) / 100;
+        row.current_amount = Math.round(row.current_amount * 100) / 100;
+        row.diff_count = row.current_count - row.previous_count;
+        row.diff_amount = Math.round((row.current_amount - row.previous_amount) * 100) / 100;
+        row.percentage = totalCurrentAmount
+          ? Math.round(row.current_amount / totalCurrentAmount * 10000) / 100
+          : 0;
+        return row;
+      });
+    }
+
+    rows.sort(function (a, b) {
+      return String(a.state).localeCompare(String(b.state)) ||
+        String(a.hub_name || "").localeCompare(String(b.hub_name || ""));
+    });
+    var totals = rows.reduce(function (total, row) {
+      ["previous_count", "previous_amount", "current_count", "current_amount",
+        "diff_count", "diff_amount"].forEach(function (field) {
+        total[field] += Number(row[field] || 0);
+      });
+      return total;
+    }, {
+      previous_count: 0,
+      previous_amount: 0,
+      current_count: 0,
+      current_amount: 0,
+      diff_count: 0,
+      diff_amount: 0
+    });
+    totals.state = "Grand Total";
+    totals.hub_name = "";
+    totals.name = "";
+    totals.percentage = totalCurrentAmount ? 100 : 0;
+    return rows.length
+      ? { rows: rows, totals: totals }
+      : { rows: [], totals: null };
+  }
+
   function buildReport(report) {
     var key = String(report || "").toLowerCase();
 
@@ -3547,77 +3745,75 @@ frappe.ready(function () {
       });
     }
 
-    if (key.indexOf("director") >= 0) {
+    if (
+      key === "director-view" ||
+      key === "state-wise" ||
+      key === "state-wise-hub-wise"
+    ) {
       return needBase().then(function (d) {
-        var s = d.summary || {};
-        var totals = d.source_scorecard_totals || {};
-        var risks = d.risk_summary || {};
-        return {
-          d: d,
-          cols: COLS_SUMMARY,
-          rows: [
-            { metric: "Total shipments (New + Pending)", count: s.total, amount: s.total_amount },
-            { metric: "New", count: s["new"], amount: totals.new_amount },
-            { metric: "Pending", count: s.pending, amount: totals.pending_amount },
-            { metric: "Cleared", count: s.cleared, amount: totals.cleared_amount },
-            { metric: "Due Soon", count: s.due_soon, amount: totals.due_soon_amount },
-            { metric: "Watch", count: risks.Watch && risks.Watch.count, amount: risks.Watch && risks.Watch.amount },
-            { metric: "Critical", count: risks.Critical && risks.Critical.count, amount: risks.Critical && risks.Critical.amount },
-            { metric: "Loss", count: risks.Loss && risks.Loss.count, amount: risks.Loss && risks.Loss.amount }
-          ]
-        };
-      });
-    }
-
-    if (key === "state-wise" || key === "state-wise-hub-wise") {
-      return fetchAllRecords({
-        sort_by: "shipment_id",
-        sort_order: "asc"
-      }).then(function (r) {
-        var grouped = {};
-        r.rows.forEach(function (row) {
-          var state = row.state || "(Unspecified)";
-          var sourceHub = row.source || "(Unassigned)";
-          var keyParts = key === "state-wise-hub-wise"
-            ? [state, sourceHub]
-            : [state];
-          var groupKey = JSON.stringify(keyParts);
-          var group = grouped[groupKey] || (grouped[groupKey] = {
-            state: state,
-            source_hub: sourceHub,
-            new_count: 0,
-            new_amount: 0,
-            pending_count: 0,
-            pending_amount: 0,
-            total: 0,
-            total_amount: 0
+        var selectedHubs = valueList(S.f.hub).slice();
+        var selectedIncharges = valueList(S.f.hubIncharge);
+        if (selectedIncharges.length) {
+          var inchargeHubs = [];
+          Object.keys(d.hub_incharge_map || {}).forEach(function (hub) {
+            if ((d.hub_incharge_map[hub] || []).some(function (name) {
+              return selectedIncharges.indexOf(name) >= 0;
+            })) {
+              inchargeHubs.push(hub);
+            }
           });
-          if (row.brsnr_status === "New") {
-            group.new_count += 1;
-            group.new_amount += Number(row.total_price || 0);
-          } else if (row.brsnr_status === "Pending") {
-            group.pending_count += 1;
-            group.pending_amount += Number(row.total_price || 0);
+          selectedHubs = selectedHubs.length
+            ? selectedHubs.filter(function (hub) { return inchargeHubs.indexOf(hub) >= 0; })
+            : inchargeHubs;
+          if (!selectedHubs.length) {
+            return {
+              d: d,
+              cols: key === "state-wise" ? COLS_STATE : COLS_STATE_HUB,
+              rows: [],
+              comparison: true
+            };
           }
-          if (row.brsnr_status === "New" || row.brsnr_status === "Pending") {
-            group.total += 1;
-            group.total_amount += Number(row.total_price || 0);
-          }
+        }
+
+        var currentDate = d.brsnr_date;
+        var previousDate = d.previous_brsnr_date;
+        var selectedStatuses = valueList(S.f.status);
+        var reportStatuses = selectedStatuses.length
+          ? selectedStatuses.filter(function (status) {
+              return status === "New" || status === "Pending";
+            })
+          : ["New", "Pending"];
+        if (!reportStatuses.length) {
+          return {
+            d: d,
+            previousDate: previousDate,
+            currentDate: currentDate,
+            cols: key === "state-wise" ? COLS_STATE : COLS_STATE_HUB,
+            rows: [],
+            comparison: true
+          };
+        }
+        return Promise.all([
+          fetchSnapshotRecords(previousDate, selectedHubs, reportStatuses),
+          fetchSnapshotRecords(currentDate, selectedHubs, reportStatuses)
+        ]).then(function (results) {
+          var comparison = buildComparisonRows(
+            results[1],
+            results[0],
+            key === "state-wise" ? "state-wise" : "state-wise-hub-wise",
+            d
+          );
+          return {
+            d: d,
+            previousDate: previousDate,
+            currentDate: currentDate,
+            cols: key === "state-wise" ? COLS_STATE : COLS_STATE_HUB,
+            rows: comparison.rows,
+            totals: comparison.totals,
+            hasSummaryRows: true,
+            comparison: true
+          };
         });
-        r.cols = key === "state-wise-hub-wise" ? COLS_STATE_HUB : COLS_STATE;
-        r.rows = Object.keys(grouped).map(function (groupKey) {
-          var row = grouped[groupKey];
-          row.new_amount = Math.round(row.new_amount * 100) / 100;
-          row.pending_amount = Math.round(row.pending_amount * 100) / 100;
-          row.total_amount = row.new_amount + row.pending_amount;
-          return row;
-        }).filter(function (row) {
-          return row.total > 0;
-        }).sort(function (a, b) {
-          return String(a.state).localeCompare(String(b.state)) ||
-            String(a.source_hub).localeCompare(String(b.source_hub));
-        });
-        return r;
       });
     }
 
@@ -3779,8 +3975,74 @@ frappe.ready(function () {
       var stamp =
         (r.d && r.d.brsnr_date) ||
         U.iso(new Date());
+      var reportTitle = report === "director-view"
+        ? "Director View Report"
+        : report === "state-wise"
+          ? "State-wise Report"
+          : report === "state-wise-hub-wise"
+            ? "State-wise Hub-wise Report"
+            : report;
+      var reportPeriod = r.previousDate || r.currentDate
+        ? "Previous: " + U.date(r.previousDate) + " · Current: " + U.date(r.currentDate)
+        : "";
+      var detailHeaders = r.comparison
+        ? r.cols.map(function (column) {
+            return column[1].indexOf("count") >= 0
+              ? "Total Shipments"
+              : column[1].indexOf("amount") >= 0
+                ? "Total Amount"
+                : column[0];
+          })
+        : headers;
+      var comparisonHead;
+      if (r.comparison) {
+        var leadColumns = report === "state-wise"
+          ? ["State"]
+          : ["State", "Hub Name", "Name"];
+        comparisonHead = "<tr>" +
+          leadColumns.map(function (label) {
+            return '<th class="brsnr-report-lead-head" rowspan="2">' +
+              U.esc(label) + "</th>";
+          }).join("") +
+          '<th class="brsnr-report-previous" colspan="2">Previous · ' +
+          U.esc(U.date(r.previousDate)) +
+          '</th><th class="brsnr-report-current" colspan="2">Current · ' +
+          U.esc(U.date(r.currentDate)) +
+          '</th><th class="brsnr-report-diff" colspan="2">Diff.</th>' +
+          '<th class="brsnr-report-percent" rowspan="2">Percentage %</th></tr><tr>' +
+          detailHeaders.slice(leadColumns.length, detailHeaders.length - 1).map(function (label) {
+            return "<th>" + U.esc(label) + "</th>";
+          }).join("") + "</tr>";
+      } else {
+        comparisonHead = "<tr>" +
+          headers.map(function (header) {
+            return "<th>" + U.esc(header) + "</th>";
+          }).join("") + "</tr>";
+      }
 
-      if (act === "csv") {
+      if (act === "view") {
+        var output = byId("brsnr-report-output");
+        output.hidden = false;
+        output.innerHTML =
+          '<div class="brsnr-panel"><div class="brsnr-panel-head"><div><h3>' +
+          U.esc(reportTitle) + '</h3><p class="brsnr-muted">' +
+          U.esc(reportPeriod) +
+          '</p></div><span class="brsnr-muted">' + U.num(rows.length) +
+          " rows</span></div><div class=\"brsnr-table-wrap\"><table class=\"brsnr-table\"><thead>" +
+          comparisonHead + "</thead><tbody>" +
+          matrix.map(function (values, index) {
+            return "<tr" + (index === matrix.length - 1 && totalRow ? ' class="brsnr-total-row"' : "") + ">" +
+              values.map(function (value, columnIndex) {
+                var key = r.cols[columnIndex][1];
+                var text = key === "percentage" && value !== "" && value !== null && value !== undefined
+                  ? U.dec(value, 2) + "%"
+                  : U.val(value);
+                return "<td>" + text + "</td>";
+              }).join("") + "</tr>";
+          }).join("") +
+          "</tbody></table></div></div>";
+        output.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else if (act === "csv") {
         var csv = [headers]
           .concat(matrix)
           .map(function (x) {
@@ -3824,14 +4086,11 @@ frappe.ready(function () {
 
         area.innerHTML =
           "<h2>BRSNR " +
-          U.esc(report) +
+          U.esc(reportTitle) +
           " report · " +
-          U.esc(stamp) +
-          "</h2><table><thead><tr>" +
-          headers.map(function (h) {
-            return "<th>" + U.esc(h) + "</th>";
-          }).join("") +
-          "</tr></thead><tbody>" +
+          U.esc(reportPeriod || stamp) +
+          "</h2><table><thead>" +
+          comparisonHead + "</thead><tbody>" +
           matrix.map(function (x) {
             return "<tr" + (x === matrix[matrix.length - 1] && totalRow ? ' class="brsnr-total-row"' : "") + ">" +
               x.map(function (c) {
@@ -3923,6 +4182,9 @@ frappe.ready(function () {
           );
 
     renderHubOptions(s.hub_options);
+    renderCurrentHubOptions(s.current_hub_options);
+    renderInchargeOptions(s.incharge_options);
+    renderStateOptions(s.state_options);
     Filters.write();
 
     var valid = (s.assignments || []).map(function (a) {
@@ -4041,6 +4303,12 @@ frappe.ready(function () {
     var snapshot = byId("brsnr-snapshot-date");
     if (snapshot) {
       snapshot.textContent = U.date(d && d.brsnr_date);
+    }
+    var amountChip = byId("brsnr-amount-kpi");
+    if (amountChip) {
+      amountChip.hidden = !S.showAmounts;
+      amountChip.textContent = "Total BRSNR Amount · " +
+        U.money(d && d.summary && d.summary.total_amount);
     }
     renderCurrentHubOptions(d && d.current_hub_options);
     renderInchargeOptions(d && d.incharge_options);
@@ -4546,6 +4814,70 @@ frappe.ready(function () {
       S.showAmounts = false;
     }
     byId("brsnr-show-amounts").checked = S.showAmounts;
+    qsa(".brsnr-field select[multiple]").forEach(function (select) {
+      MultiSelect.refresh(select);
+    });
+
+    document.addEventListener("click", function (event) {
+      var trigger = event.target.closest("[data-ms-toggle]");
+      if (trigger) {
+        var widget = trigger.closest(".brsnr-multiselect");
+        var menu = widget.querySelector(".brsnr-ms-menu");
+        var opening = menu.hidden;
+        qsa(".brsnr-ms-menu").forEach(function (otherMenu) {
+          otherMenu.hidden = true;
+          var otherTrigger = otherMenu.parentElement.querySelector("[data-ms-toggle]");
+          if (otherTrigger) otherTrigger.setAttribute("aria-expanded", "false");
+        });
+        menu.hidden = !opening;
+        trigger.setAttribute("aria-expanded", String(opening));
+        if (opening) {
+          var search = menu.querySelector("[data-ms-search]");
+          if (search) search.focus();
+        }
+        return;
+      }
+
+      var action = event.target.closest("[data-ms-all], [data-ms-clear]");
+      if (action) {
+        var actionWidget = action.closest(".brsnr-multiselect");
+        var sourceSelect = byId(actionWidget.getAttribute("data-for"));
+        Array.prototype.forEach.call(sourceSelect.options, function (option) {
+          option.selected = action.hasAttribute("data-ms-all");
+        });
+        MultiSelect.refresh(sourceSelect);
+        var reopenedMenu = actionWidget.querySelector(".brsnr-ms-menu");
+        reopenedMenu.hidden = false;
+        actionWidget.querySelector("[data-ms-toggle]").setAttribute("aria-expanded", "true");
+        return;
+      }
+
+      if (!event.target.closest(".brsnr-multiselect")) {
+        qsa(".brsnr-ms-menu").forEach(function (menu) {
+          menu.hidden = true;
+          menu.parentElement.querySelector("[data-ms-toggle]").setAttribute("aria-expanded", "false");
+        });
+      }
+    });
+
+    document.addEventListener("change", function (event) {
+      var checkbox = event.target.closest("[data-ms-option]");
+      if (!checkbox) return;
+      var widget = checkbox.closest(".brsnr-multiselect");
+      var select = byId(widget.getAttribute("data-for"));
+      var option = select.options[Number(checkbox.getAttribute("data-ms-option"))];
+      if (option) option.selected = checkbox.checked;
+      MultiSelect.caption(widget, select);
+    });
+
+    document.addEventListener("input", function (event) {
+      var search = event.target.closest("[data-ms-search]");
+      if (!search) return;
+      var query = search.value.trim().toLowerCase();
+      qsa(".brsnr-ms-option", search.closest(".brsnr-ms-menu")).forEach(function (row) {
+        row.hidden = row.textContent.toLowerCase().indexOf(query) < 0;
+      });
+    });
 
     // navigation (delegated)
     byId("brsnr-nav").addEventListener("click", function (e) {
