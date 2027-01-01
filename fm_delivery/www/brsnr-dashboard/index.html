@@ -15,7 +15,7 @@
     document.documentElement.setAttribute("data-brsnr-theme", t);
   })();
 </script>
-<link rel="stylesheet" href="/assets/fm_delivery/css/brsnr-dashboard.css">
+<link rel="stylesheet" href="/assets/fm_delivery/css/brsnr-dashboard.css?v=20261231-reports">
 {% endblock %}
 
 {% block page_content %}
@@ -158,6 +158,8 @@
         <div class="brsnr-field"><span>Hub</span><select id="brsnr-hub" multiple aria-label="Filter by one or more source hubs"></select></div>
         <div class="brsnr-field"><span>Hub incharge</span><select id="brsnr-incharge" multiple aria-label="Filter by one or more hub incharges"></select></div>
         <div class="brsnr-field"><span>State</span><select id="brsnr-state" multiple aria-label="Filter by one or more states"></select></div>
+        <div class="brsnr-field"><span>Hub incharge state</span><select id="brsnr-incharge-state" multiple aria-label="Filter by hub incharge state"></select></div>
+        <div class="brsnr-field"><span>Incharge assignment</span><select id="brsnr-incharge-assignment" multiple aria-label="Filter by hub incharge assignments"></select></div>
         <div class="brsnr-field"><span>Current hub</span><select id="brsnr-current-hub" multiple aria-label="Filter by one or more current hubs"></select></div>
         <div class="brsnr-field"><span>BRSNR status</span>
           <select id="brsnr-status" multiple><option>New</option><option>Pending</option><option>Cleared</option></select>
@@ -169,13 +171,13 @@
         <label class="brsnr-field brsnr-field-grow"><span>Search shipment</span>
           <span class="brsnr-input-ico"><svg class="brsnr-ico"><use href="#i-search"/></svg><input type="search" id="brsnr-search" placeholder="Shipment, Casper ID, partner, hub" autocomplete="off"></span></label>
         <div class="brsnr-filter-actions">
-          <label class="brsnr-field brsnr-field-inline brsnr-show-amounts"><input type="checkbox" id="brsnr-show-amounts"><span>Show amount</span></label>
+          <label class="brsnr-show-amounts"><input type="checkbox" id="brsnr-show-amounts"><span>Show Amount</span></label>
           <button type="button" class="brsnr-btn brsnr-btn-primary" id="brsnr-apply">Apply</button>
           <button type="button" class="brsnr-btn" id="brsnr-reset">Reset</button>
           <button type="button" class="brsnr-btn" id="brsnr-refresh">Refresh</button>
         </div>
       </div>
-      <div class="brsnr-amount-chip" id="brsnr-amount-kpi" hidden></div>
+      <div class="brsnr-chips" id="brsnr-active-filters" aria-label="Applied filters"></div>
     </section>
 
     <main class="brsnr-content" id="brsnr-content">
@@ -340,13 +342,13 @@
 
       <!-- ===== REPORTS ===== -->
       <section class="brsnr-section" id="brsnr-sec-reports" data-section="reports" hidden>
-        <div class="brsnr-report-grid">
-          <article class="brsnr-report" data-report="director-view"><h3>Director View Report</h3><p>Previous-to-current shipments and amount by State and Hub, with differences and percentage share.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm brsnr-btn-primary" data-act="view">View report</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
+        <div class="brsnr-report-grid" id="brsnr-report-grid">
+          <article class="brsnr-report" data-report="director-view"><h3>Director View Report</h3><p>Hub by hub: previous, current, difference and share of total amount.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm brsnr-btn-primary" data-act="view">View report</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
           <article class="brsnr-report" data-report="summary"><h3>Summary</h3><p>Filtered snapshot KPIs, risk counts, shipment value and Loss amount.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
           <article class="brsnr-report" data-report="hub-wise"><h3>Hub-wise</h3><p>Source Hub shipment status, risk and amount scorecard.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
           <article class="brsnr-report" data-report="incharge-wise"><h3>Incharge-wise</h3><p>Valid active assignments and filtered shipment metrics.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
-          <article class="brsnr-report" data-report="state-wise"><h3>State-wise</h3><p>Previous-to-current shipment and amount totals grouped by State.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm brsnr-btn-primary" data-act="view">View report</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
-          <article class="brsnr-report" data-report="state-wise-hub-wise"><h3>State-wise Hub-wise</h3><p>Previous-to-current shipment and amount totals grouped by State and Hub.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm brsnr-btn-primary" data-act="view">View report</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
+          <article class="brsnr-report" data-report="state-wise"><h3>State-wise</h3><p>One row per State: previous, current, difference and share of total amount.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm brsnr-btn-primary" data-act="view">View report</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
+          <article class="brsnr-report" data-report="state-wise-hub-wise"><h3>State-wise Hub-wise</h3><p>Hubs listed under each State, with a total for every State.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm brsnr-btn-primary" data-act="view">View report</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
           <article class="brsnr-report" data-report="ageing-due"><h3>Ageing and Due</h3><p>Shipment aging, due month, days remaining and financial risk.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
           <article class="brsnr-report" data-report="clearance"><h3>Clearance</h3><p>Filtered operational and financial clearance records.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
           <article class="brsnr-report" data-report="daily"><h3>Daily BRSNR</h3><p>Every shipment in the selected snapshot.</p><div class="brsnr-report-actions"><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="csv">Export CSV</button><button type="button" class="brsnr-btn brsnr-btn-sm" data-act="print">Print</button></div></article>
@@ -392,5 +394,5 @@
 
 {% block script %}
 <script src="/assets/fm_delivery/js/vendor/chart.umd.js"></script>
-<script src="/assets/fm_delivery/js/brsnr-dashboard.js?v=20261008-nav-fix"></script>
+<script src="/assets/fm_delivery/js/brsnr-dashboard.js?v=20261231-reports"></script>
 {% endblock %}

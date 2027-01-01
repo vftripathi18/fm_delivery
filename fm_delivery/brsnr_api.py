@@ -1323,6 +1323,96 @@ def get_authorized_hubs(identity, as_of=None):
     return hub_names, [dict(a) for a in assignments], options
 
 
+UNSPECIFIED_STATE = "(Unspecified)"
+
+
+def _state_sql(alias):
+    """Trimmed State of a shipment row; blank States share one label everywhere."""
+    return f"COALESCE(NULLIF(TRIM({alias}.state), ''), '{UNSPECIFIED_STATE}')"
+
+
+def get_incharge_scope(identity, hubs, as_of):
+    """(incharge_options, hub_incharge_map) behind the Hub Incharge filter.
+
+    Director -> every active incharge; Incharge -> only themselves.
+    A hub maps to the incharges assigned on `as_of`. When the hub had nobody
+    assigned on that date, its other active assignments are used, so snapshots
+    older than the assignment records can still be filtered by incharge.
+    """
+    filters = {"active": 1}
+    if identity["type"] == "Incharge":
+        filters["name"] = identity["name"]
+    options = frappe.get_all(
+        INCHARGE_DOCTYPE,
+        filters=filters,
+        fields=["name", "incharge_name"],
+        order_by="incharge_name asc",
+        limit_page_length=0,
+    )
+    names = {row.name for row in options}
+    if not names or not hubs:
+        return [dict(row) for row in options], {}
+
+    as_of = getdate(as_of)
+    valid, fallback = {}, {}
+    for row in frappe.get_all(
+        ASSIGNMENT_DOCTYPE,
+        filters={"active": 1, "hub": ["in", list(hubs)], "hub_incharge": ["in", list(names)]},
+        fields=["hub", "hub_incharge", "from_date", "to_date"],
+        order_by="hub asc, hub_incharge asc",
+        limit_page_length=0,
+    ):
+        on_date = (not row.from_date or getdate(row.from_date) <= as_of) and (
+            not row.to_date or getdate(row.to_date) >= as_of
+        )
+        owners = (valid if on_date else fallback).setdefault(row.hub, [])
+        if row.hub_incharge not in owners:
+            owners.append(row.hub_incharge)
+    return [dict(row) for row in options], {**fallback, **valid}
+
+
+def get_state_options(hubs):
+    """Distinct BRSNR Shipment states for the hubs, blank ones last."""
+    rows = _sql(
+        f"""
+        SELECT DISTINCT {_state_sql("s")} AS state
+        FROM `tab{SHIPMENT_DOCTYPE}` s
+        WHERE s.source IN %(hubs)s
+        """,
+        {"hubs": tuple(hubs or [""])},
+    )
+    return sorted(
+        (row.state for row in rows),
+        key=lambda state: (state == UNSPECIFIED_STATE, state.lower()),
+    )
+
+
+def get_incharge_state_options(hubs, hub_incharge_map):
+    """States represented by hubs assigned to Hub Incharges.
+
+    The BRSNR Hub Incharge DocType has no state field.  This separate filter
+    therefore uses the assigned hub's actual BRSNR Shipment.state values and
+    never reads from another DocType or a hardcoded state list.
+    """
+    assigned_hubs = sorted(set(hub for hub, owners in (hub_incharge_map or {}).items() if owners))
+    if not assigned_hubs:
+        assigned_hubs = list(hubs or [])
+    if not assigned_hubs:
+        return []
+    rows = _sql(
+        f"""
+        SELECT DISTINCT {_state_sql("s")} AS state
+        FROM `tab{SHIPMENT_DOCTYPE}` s
+        WHERE s.source IN %(hubs)s
+        """,
+        {"hubs": tuple(assigned_hubs)},
+    )
+    return sorted(
+        (row.state for row in rows),
+        key=lambda state: (state == UNSPECIFIED_STATE, state.lower()),
+    )
+
+
 # ---------------------------------------------------------------------------
 # OTP + session tokens
 # ---------------------------------------------------------------------------
@@ -1561,26 +1651,7 @@ def get_portal_session(token=None):
     """Validate a stored token and return the caller's identity/scope (page reload)."""
     identity = require_portal_identity(token)
     hubs, assignments, options = get_authorized_hubs(identity, today())
-    incharges = _sql(
-        f"""
-        SELECT DISTINCT i.name, i.incharge_name
-        FROM `tab{ASSIGNMENT_DOCTYPE}` a
-        INNER JOIN `tab{INCHARGE_DOCTYPE}` i ON i.name = a.hub_incharge
-        WHERE a.hub IN %(hubs)s AND a.active = 1 AND i.active = 1
-        AND (a.from_date IS NULL OR a.from_date <= %(d)s)
-        AND (a.to_date IS NULL OR a.to_date >= %(d)s)
-        ORDER BY i.incharge_name
-        """,
-        {"hubs": tuple(hubs or [""]), "d": today()},
-    )
-    states = _sql(
-        f"""
-        SELECT DISTINCT state FROM `tab{SHIPMENT_DOCTYPE}`
-        WHERE source IN %(hubs)s AND state IS NOT NULL AND TRIM(state) != ''
-        ORDER BY state
-        """,
-        {"hubs": tuple(hubs or [""])},
-    )
+    incharges, _hub_map = get_incharge_scope(identity, hubs, today())
     current_hubs = _sql(
         f"""
         SELECT DISTINCT COALESCE(NULLIF(current_hub, ''), '(Unassigned)') AS current_hub
@@ -1601,8 +1672,9 @@ def get_portal_session(token=None):
         "email": identity["email"],
         "assignments": assignments,
         "hub_options": options,
-        "incharge_options": [dict(row) for row in incharges],
-        "state_options": [row.state for row in states],
+        "incharge_options": incharges,
+        "state_options": get_state_options(hubs),
+        "incharge_state_options": get_incharge_state_options(hubs, _hub_map),
         "current_hub_options": [row.current_hub for row in current_hubs],
     }
 
@@ -1727,6 +1799,7 @@ def _loss_register_sql():
 
 
 _SNAP_ONE = _snapshot_sql("h.brsnr_date = %(d)s")
+_SNAP_EVENTS = _snapshot_sql("h.brsnr_date BETWEEN %(rf)s AND %(rt)s")
 _SNAP_TREND = _snapshot_sql("h.brsnr_date BETWEEN %(tf)s AND %(d)s")
 
 
@@ -1737,7 +1810,8 @@ def _sql(query, params):
 def _empty_summary():
     return {
         "total": 0,
-        "total_amount": 0, "new": 0, "pending": 0, "cleared": 0,
+        "total_amount": 0, "new_amount": 0, "pending_amount": 0,
+        "cleared_amount": 0, "due_soon_amount": 0, "new": 0, "pending": 0, "cleared": 0,
         "clearance_percentage": 0, "due_soon": 0, "loss": 0,
         "loss_value": 0, "avg_aging": 0, "average_aging": 0,
         "watch": 0, "watch_value": 0, "critical": 0, "critical_value": 0,
@@ -1815,6 +1889,8 @@ def get_dashboard_data(
     hub=None,
     current_hub=None,
     hub_incharge=None,
+    hub_incharge_state=None,
+    hub_incharge_assignment=None,
     state=None,
     status=None,
     clearance_status=None,
@@ -1826,6 +1902,7 @@ def get_dashboard_data(
     loss_start=0,
     sort_by=None,
     sort_order=None,
+    include_comparison=0,
     token=None,
 ):
     """BRSNR dashboard API with backend-enforced authorization.
@@ -1840,6 +1917,9 @@ def get_dashboard_data(
     are event counts over [from, snapshot]; Loss is cumulative THROUGH the selected
     date (loss_date <= date) from the master lifecycle, so the Loss Register
     survives after rows leave the Excel.
+
+    include_comparison adds `comparison`: open (New + Pending) shipments per State
+    and Hub on the selected snapshot against the snapshot before it.
     """
     identity = require_portal_identity(token)
 
@@ -1931,32 +2011,18 @@ def get_dashboard_data(
         """,
         assignment_params,
     )
-    incharge_options = []
-    for row in assignment_rows:
-        if not any(item["name"] == row.hub_incharge for item in incharge_options):
-            incharge_options.append({
-                "name": row.hub_incharge,
-                "incharge_name": row.incharge_name,
-            })
     assignment_rows = [row for row in assignment_rows if row.hub in selected]
-    hub_incharge_map = {}
-    for row in assignment_rows:
-        hub_incharge_map.setdefault(row.hub, [])
-        if row.hub_incharge not in hub_incharge_map[row.hub]:
-            hub_incharge_map[row.hub].append(row.hub_incharge)
-
-    state_params = {**params, "all_hubs": tuple(authorized)}
-    state_rows = _sql(
-        f"""
-        SELECT DISTINCT state
-        FROM `tab{SHIPMENT_DOCTYPE}`
-        WHERE source IN %(all_hubs)s
-            AND state IS NOT NULL AND TRIM(state) != ''
-        ORDER BY state
-        """,
-        state_params,
+    incharge_options, hub_incharge_map = get_incharge_scope(
+        identity, selected, snapshot_date
     )
-    state_options = [row.state for row in state_rows if row.state]
+    state_options = get_state_options(authorized)
+    incharge_state_options = get_incharge_state_options(selected, hub_incharge_map)
+
+    assignment_options = [
+        {"name": row.name, "label": f"{row.hub_name} — {row.incharge_name}"}
+        for row in assignment_rows
+    ]
+
     current_hub_rows = _sql(
         f"""
         SELECT DISTINCT COALESCE(NULLIF(current_hub, ''), '(Unassigned)') AS current_hub
@@ -1964,7 +2030,7 @@ def get_dashboard_data(
         WHERE brsnr_date = %(d)s AND source IN %(all_hubs)s
         ORDER BY current_hub
         """,
-        state_params,
+        {**params, "all_hubs": tuple(authorized)},
     )
     current_hub_options = [row.current_hub for row in current_hub_rows]
 
@@ -1975,7 +2041,8 @@ def get_dashboard_data(
         if invalid_incharges:
             frappe.throw(_("Invalid hub incharge filter."), frappe.ValidationError)
         incharge_hubs = sorted({
-            row.hub for row in assignment_rows if row.hub_incharge in incharge_values
+            hub for hub, owners in hub_incharge_map.items()
+            if set(owners) & set(incharge_values)
         })
         if incharge_hubs:
             params["incharge_hubs"] = tuple(incharge_hubs)
@@ -1988,6 +2055,49 @@ def get_dashboard_data(
         incharge_filter_sql = ""
         loss_incharge_filter_sql = ""
 
+    incharge_state_values = _normalize_filter_list(hub_incharge_state)
+    if incharge_state_values:
+        valid_incharge_states = set(incharge_state_options)
+        invalid = [value for value in incharge_state_values if value not in valid_incharge_states]
+        if invalid:
+            frappe.throw(_("Invalid hub incharge state filter."), frappe.ValidationError)
+        params["incharge_states"] = tuple(incharge_state_values)
+        incharge_state_filter_sql = (
+            f" AND x.source IN (SELECT DISTINCT s.source FROM `tab{SHIPMENT_DOCTYPE}` s "
+            f"WHERE s.source IN %(hubs)s AND {_state_sql('s')} IN %(incharge_states)s)"
+        )
+        loss_incharge_state_filter_sql = (
+            f"l.source IN (SELECT DISTINCT s.source FROM `tab{SHIPMENT_DOCTYPE}` s "
+            f"WHERE s.source IN %(hubs)s AND {_state_sql('s')} IN %(incharge_states)s)"
+        )
+    else:
+        incharge_state_filter_sql = ""
+        loss_incharge_state_filter_sql = ""
+
+    assignment_values = _normalize_filter_list(hub_incharge_assignment)
+    assignment_filter_sql = ""
+    loss_assignment_filter_sql = ""
+    if assignment_values:
+        valid_assignments = {row["name"] for row in assignment_options}
+        if any(value not in valid_assignments for value in assignment_values):
+            frappe.throw(_("Invalid hub incharge assignment filter."), frappe.ValidationError)
+        assignment_hub_incharges = _sql(
+            f"""
+            SELECT hub, hub_incharge
+            FROM `tab{ASSIGNMENT_DOCTYPE}`
+            WHERE name IN %(assignment_names)s AND active = 1
+            """,
+            {"assignment_names": tuple(assignment_values)},
+        )
+        assignment_hubs = tuple(sorted({row.hub for row in assignment_hub_incharges}))
+        if assignment_hubs:
+            params["assignment_hubs"] = assignment_hubs
+            assignment_filter_sql = " AND x.source IN %(assignment_hubs)s"
+            loss_assignment_filter_sql = "l.source IN %(assignment_hubs)s"
+        else:
+            assignment_filter_sql = " AND 1 = 0"
+            loss_assignment_filter_sql = "1 = 0"
+
     state_values = _normalize_filter_list(state)
     if state_values:
         valid_states = set(state_options)
@@ -1995,8 +2105,8 @@ def get_dashboard_data(
         if invalid_states:
             frappe.throw(_("Invalid state filter."), frappe.ValidationError)
         params["states"] = tuple(state_values)
-        state_filter_sql = " AND s.state IN %(states)s"
-        loss_state_filter_sql = "l.state IN %(states)s"
+        state_filter_sql = f" AND {_state_sql('s')} IN %(states)s"
+        loss_state_filter_sql = f"{_state_sql('l')} IN %(states)s"
     else:
         state_filter_sql = ""
         loss_state_filter_sql = ""
@@ -2034,12 +2144,16 @@ def get_dashboard_data(
     snapshot_filter_sql = (
         f"{status_filter_sql}{clearance_filter_sql}"
         f"{risk_filter_sql}{current_hub_filter_sql}{search_filter_sql}"
-        f"{incharge_filter_sql}{state_filter_sql}"
+        f"{incharge_filter_sql}{incharge_state_filter_sql}{assignment_filter_sql}{state_filter_sql}"
     )
 
     loss_filters = []
     if loss_incharge_filter_sql:
         loss_filters.append(loss_incharge_filter_sql)
+    if loss_incharge_state_filter_sql:
+        loss_filters.append(loss_incharge_state_filter_sql)
+    if loss_assignment_filter_sql:
+        loss_filters.append(loss_assignment_filter_sql)
     if loss_state_filter_sql:
         loss_filters.append(loss_state_filter_sql)
     if status_values:
@@ -2068,9 +2182,12 @@ def get_dashboard_data(
         SELECT
             COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN 1 ELSE 0 END), 0) AS total,
             COALESCE(SUM(CASE WHEN x.brsnr_status = 'Pending' THEN 1 ELSE 0 END), 0) AS pending_count,
+            COALESCE(SUM(CASE WHEN x.brsnr_status = 'New' THEN 1 ELSE 0 END), 0) AS new_count,
             COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN 1 ELSE 0 END), 0) AS open_count,
             COALESCE(SUM(CASE WHEN x.brsnr_status IN ('New', 'Pending') THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS open_amount,
             COALESCE(SUM(CASE WHEN x.clearance_status = 'Due Soon' THEN 1 ELSE 0 END), 0) AS due_soon,
+            COALESCE(SUM(CASE WHEN x.brsnr_status = 'Pending' THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS pending_amount,
+            COALESCE(SUM(CASE WHEN x.clearance_status = 'Due Soon' THEN COALESCE(x.total_price, 0) ELSE 0 END), 0) AS due_soon_amount,
             COALESCE(AVG(x.aging), 0) AS avg_aging
         FROM {_SNAP_ONE}
         LEFT JOIN `tab{SHIPMENT_DOCTYPE}` s ON s.name = x.shipment
@@ -2080,19 +2197,21 @@ def get_dashboard_data(
     )
     snap = snap[0] if snap else {}
 
-    events = {
-        r.brsnr_status: cint(r.c)
-        for r in _sql(
-            f"""
-            SELECT x.brsnr_status, COUNT(DISTINCT x.shipment, x.brsnr_date) AS c
-            FROM {_SNAP_TREND}
-            LEFT JOIN `tab{SHIPMENT_DOCTYPE}` s ON s.name = x.shipment
-            WHERE 1 = 1 {snapshot_filter_sql}
-            GROUP BY x.brsnr_status
-            """,
-            params,
-        )
-    }
+    events = {}
+    event_amounts = {}
+    for row in _sql(
+        f"""
+        SELECT x.brsnr_status, COUNT(DISTINCT x.shipment, x.brsnr_date) AS c,
+            COALESCE(SUM(COALESCE(x.total_price, 0)), 0) AS amount
+        FROM {_SNAP_EVENTS}
+        LEFT JOIN `tab{SHIPMENT_DOCTYPE}` s ON s.name = x.shipment
+        WHERE 1 = 1 {snapshot_filter_sql}
+        GROUP BY x.brsnr_status
+        """,
+        params,
+    ):
+        events[row.brsnr_status] = cint(row.c)
+        event_amounts[row.brsnr_status] = round(flt(row.amount), 2)
 
     loss_summary_rows = _sql(
         f"""
@@ -2150,9 +2269,13 @@ def get_dashboard_data(
     avg_aging = round(flt(snap.get("avg_aging")), 2)
 
     summary = {
-        "total": cint(snap.get("total")),
+        "total": cint(snap.get("pending_count")) + cint(snap.get("new_count")),
         "total_amount": round(flt(snap.get("open_amount")), 2),
-        "new": events.get("New", 0),
+        "new": cint(snap.get("new_count")),
+        "new_amount": round(flt(snap.get("open_amount")) - flt(snap.get("pending_amount")), 2),
+        "pending_amount": round(flt(snap.get("pending_amount")), 2),
+        "cleared_amount": event_amounts.get("Cleared", 0),
+        "due_soon_amount": round(flt(snap.get("due_soon_amount")), 2),
         "pending": cint(snap.get("pending_count")),
         "cleared": cleared_range,
         "clearance_percentage": round(cleared_range / denominator * 100, 2) if denominator else 0,
@@ -2530,6 +2653,55 @@ def get_dashboard_data(
     incharge_scorecard_totals["avg_aging"] = source_scorecard_totals["avg_aging"]
     incharge_scorecard_totals["loss_value"] = source_scorecard_totals["loss_amount"]
 
+    comparison = None
+    if cint(include_comparison):
+        incharge_names = {
+            row["name"]: row["incharge_name"] or row["name"] for row in incharge_options
+        }
+        compared = {}
+        for prefix, as_of in (("previous", previous_brsnr_date), ("current", snapshot_date)):
+            if not as_of:
+                continue
+            for row in _sql(
+                f"""
+                SELECT {_state_sql("s")} AS state, x.source,
+                    COUNT(*) AS shipments,
+                    COALESCE(SUM(COALESCE(x.total_price, 0)), 0) AS amount
+                FROM {_SNAP_ONE}
+                LEFT JOIN `tab{SHIPMENT_DOCTYPE}` s ON s.name = x.shipment
+                WHERE x.brsnr_status IN ('New', 'Pending') {snapshot_filter_sql}
+                GROUP BY {_state_sql("s")}, x.source
+                """,
+                {**params, "d": as_of},
+            ):
+                item = compared.setdefault(
+                    (row.state, row.source),
+                    {
+                        "state": row.state,
+                        "hub": row.source,
+                        "incharge": ", ".join(
+                            incharge_names[name]
+                            for name in hub_incharge_map.get(row.source, [])
+                        ),
+                        "previous_count": 0, "previous_amount": 0,
+                        "current_count": 0, "current_amount": 0,
+                    },
+                )
+                item[f"{prefix}_count"] = cint(row.shipments)
+                item[f"{prefix}_amount"] = round(flt(row.amount), 2)
+        comparison = {
+            "previous_date": previous_brsnr_date,
+            "current_date": snapshot_date,
+            "rows": sorted(
+                compared.values(),
+                key=lambda row: (
+                    row["state"] == UNSPECIFIED_STATE,
+                    row["state"].lower(),
+                    row["hub"].lower(),
+                ),
+            ),
+        }
+
     # ---- risk and Loss Register -----------------------------------------
     risk = _sql(
         f"""
@@ -2595,6 +2767,8 @@ def get_dashboard_data(
         "incharge_options": incharge_options,
         "hub_incharge_map": hub_incharge_map,
         "state_options": state_options,
+        "incharge_state_options": incharge_state_options,
+        "assignment_options": assignment_options,
         "current_hub_options": current_hub_options,
         "assignments": assignments if identity["type"] == "Incharge" else [],
         "brsnr_date": snapshot_date,
@@ -2606,6 +2780,8 @@ def get_dashboard_data(
             "hub": hub,
             "current_hub": current_hub,
             "hub_incharge": hub_incharge,
+            "hub_incharge_state": hub_incharge_state,
+            "hub_incharge_assignment": hub_incharge_assignment,
             "state": state,
             "status": status,
             "clearance_status": clearance_status,
@@ -2613,6 +2789,7 @@ def get_dashboard_data(
             "search": search,
         },
         "summary": summary,
+        "comparison": comparison,
         "risk_summary": risk_summary,
         "records": records,
         "records_total": records_total,
